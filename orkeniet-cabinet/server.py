@@ -1,4 +1,5 @@
-import os, json, hmac, hashlib, secrets, time, random
+import os, json, hmac, hashlib, secrets, time, random, re, threading
+from collections import defaultdict, deque
 from flask import Flask, request, jsonify, send_from_directory
 import psycopg
 from psycopg.rows import dict_row
@@ -13,6 +14,21 @@ ADMIN=os.environ.get('ADMIN_SECRET','')
 try: KEY=json.loads(os.environ.get('ANSWER_KEY','[]'))
 except ValueError: KEY=[]
 rng=random.SystemRandom()
+LIMIT_LOCK=threading.Lock()
+FAILURES=defaultdict(deque)
+GLOBAL_FAILURES=deque()
+def blocked(client,now):
+    with LIMIT_LOCK:
+        for q in (FAILURES[client],GLOBAL_FAILURES):
+            while q and q[0]<=now-60: q.popleft()
+        return len(FAILURES[client])>=8 or len(GLOBAL_FAILURES)>=80
+def record_failure(client,now):
+    with LIMIT_LOCK:
+        FAILURES[client].append(now); GLOBAL_FAILURES.append(now)
+        if len(FAILURES)>3000:
+            for k in list(FAILURES):
+                if not FAILURES[k] or FAILURES[k][-1]<=now-60: FAILURES.pop(k,None)
+
 def db(): return psycopg.connect(DB, connect_timeout=5, row_factory=dict_row)
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
 def ready(): return bool(DB and len(ADMIN)>=24 and len(KEY)==20)
@@ -23,6 +39,9 @@ def setup():
             lang text NOT NULL, format text NOT NULL, started bigint, deadline bigint,
             layout jsonb NOT NULL DEFAULT '[]'::jsonb, answers jsonb NOT NULL DEFAULT '{}'::jsonb,
             score integer, finished bigint)""")
+        c.execute('ALTER TABLE orkeniet_demo_attempts ADD COLUMN IF NOT EXISTS display_code text')
+        c.execute('ALTER TABLE orkeniet_demo_attempts ADD COLUMN IF NOT EXISTS browser_hash text')
+        c.execute('CREATE UNIQUE INDEX IF NOT EXISTS orkeniet_demo_code_idx ON orkeniet_demo_attempts(display_code)')
 def fail(msg,status=400): return jsonify(error=msg),status
 @app.after_request
 def secure(r):
@@ -41,7 +60,7 @@ def health():
         return jsonify(ok=True,pilot=True)
     except Exception: return fail('Database unavailable',503)
 def get_attempt(c,code):
-    if not isinstance(code,str) or len(code)>100: return None
+    if not isinstance(code,str) or not re.fullmatch(r'[0-9]{4}',code.strip()): return None
     return c.execute('SELECT * FROM orkeniet_demo_attempts WHERE code_hash=%s FOR UPDATE',(digest(code.strip().upper()),)).fetchone()
 def finalize(c,a,now):
     if a['finished'] is not None: return a
@@ -61,10 +80,23 @@ def state(a,now):
 def participant():
     if not ready(): return fail('Service setup pending / Сервис настраивается',503)
     data=request.get_json(silent=True) or {}; now=int(time.time()); action=data.get('action')
+    token=data.get('browserToken',''); client=request.remote_addr or 'unknown'
+    if not isinstance(token,str) or not re.fullmatch(r'[a-f0-9]{64}',token): return fail('Браузерді жаңартыңыз / Обновите страницу',400)
+    bh=digest(token)
     try:
         with db() as c:
             a=get_attempt(c,data.get('code'))
-            if not a: return fail('Код табылмады / Код не найден',403)
+            if not a or (a['browser_hash'] and not hmac.compare_digest(a['browser_hash'],bh)):
+                if blocked(client,now): return fail('Тым көп әрекет. 60 секундтан кейін қайталаңыз / Слишком много попыток. Повторите через 60 секунд',429)
+                record_failure(client,now)
+                return fail('Код жарамсыз немесе басқа браузерде пайдаланылған / Код неверен или уже привязан к другому браузеру',403)
+            if not a['browser_hash']:
+                if blocked(client,now): return fail('Тым көп әрекет / Слишком много попыток',429)
+                if action!='state':
+                    record_failure(client,now)
+                    return fail('Код жарамсыз немесе басқа браузерде пайдаланылған / Код неверен или уже привязан к другому браузеру',403)
+                c.execute('UPDATE orkeniet_demo_attempts SET browser_hash=%s WHERE id=%s',(bh,a['id']))
+                a['browser_hash']=bh
             if a['started'] and a['finished'] is None and now>=a['deadline']: a=finalize(c,a,now)
             if action=='start' and not a['started']:
                 if data.get('agree') is not True: return fail('Подтвердите правила')
@@ -99,14 +131,20 @@ def admin():
             if action=='create':
                 lang=d.get('lang');fmt=d.get('format')
                 if lang not in ('kk','ru') or fmt not in ('contest','certificate'):return fail('Выберите язык и формат')
-                code=secrets.token_hex(12).upper(); ident='DEMO-'+secrets.token_hex(5).upper()
-                c.execute('INSERT INTO orkeniet_demo_attempts(id,code_hash,created_at,lang,format) VALUES(%s,%s,%s,%s,%s)',(ident,digest(code),now,lang,fmt))
-                return jsonify(id=ident,code=code)
+                for _ in range(100):
+                    code=str(1000+secrets.randbelow(9000)); ident='DEMO-'+secrets.token_hex(5).upper()
+                    row=c.execute('INSERT INTO orkeniet_demo_attempts(id,code_hash,created_at,lang,format,display_code) VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id',(ident,digest(code),now,lang,fmt,code)).fetchone()
+                    if row: return jsonify(id=ident,code=code)
+                return fail('Бос код жоқ / Нет свободного кода',409)
+            if action=='rebind':
+                cid=d.get('id','')
+                row=c.execute('UPDATE orkeniet_demo_attempts SET browser_hash=NULL WHERE id=%s AND finished IS NULL RETURNING id',(cid,)).fetchone()
+                return jsonify(ok=True) if row else fail('Қолжетімсіз / Недоступно',404)
             if action not in ('list','export'): return fail('Unknown operation')
             rows=c.execute('SELECT * FROM orkeniet_demo_attempts ORDER BY created_at DESC LIMIT 500 FOR UPDATE').fetchall()
             for a in rows:
                 if a['started'] and a['finished'] is None and now>=a['deadline']:finalize(c,a,now)
-            result=[{**{k:a[k] for k in ['id','lang','format','created_at','started','deadline','score','finished']},'answered':len(a['answers'])} for a in rows]
+            result=[{**{k:a[k] for k in ['id','display_code','lang','format','created_at','started','deadline','score','finished']},'answered':len(a['answers'])} for a in rows]
             if action=='export':
                 for i,a in enumerate(rows):result[i]['answers']=a['answers'];result[i]['layout']=a['layout']
             return jsonify(rows=result)
