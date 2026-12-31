@@ -1,4 +1,4 @@
-import os, json, hmac, hashlib, secrets, time, random, re, threading
+import os, json, hmac, hashlib, secrets, time, random, re, threading, gzip, base64
 from collections import defaultdict, deque
 from flask import Flask, request, jsonify, send_from_directory
 import psycopg
@@ -13,6 +13,30 @@ DB=os.environ.get('DATABASE_URL','')
 ADMIN=os.environ.get('ADMIN_SECRET','')
 try: KEY=json.loads(os.environ.get('ANSWER_KEY','[]'))
 except ValueError: KEY=[]
+# Private draft banks: only the list of profile names and an attempt's questions are returned.
+PACK=None
+PACK_ERROR=False
+try:
+    parts=sorted(k for k in os.environ if re.fullmatch(r'BANK_PACK_[0-9]{2}',k))
+    if parts:
+        PACK=json.loads(gzip.decompress(base64.b64decode(''.join(os.environ[k] for k in parts))))
+        assert len(PACK['general'])==8 and len(PACK['profiles'])>=1
+        for pid,p in PACK['profiles'].items():
+            assert len(p['questions'])==12 and isinstance(p['kk'],str) and isinstance(p['ru'],str)
+            for i,q in enumerate(PACK['general']+p['questions']):
+                assert q['id']==i and q['key'] in range(4) and len(q['kkOptions'])==4 and len(q['ruOptions'])==4
+except Exception:
+    PACK_ERROR=True; PACK=None
+LEGACY_LABEL={'kk':'Мектеп • Қазақстан тарихы (бастапқы демо)','ru':'Школа • История Казахстана (исходный демо)'}
+def profiles():
+    if not PACK: return [{'id':'legacy',**LEGACY_LABEL}]
+    return [{'id':pid,'kk':p['kk'],'ru':p['ru']} for pid,p in PACK['profiles'].items()]
+def bank_for(a):
+    if a.get('bank_snapshot'): return a['bank_snapshot']
+    return [dict(q,key=KEY[i]) for i,q in enumerate(BANK)]
+def label_for(a):
+    return a.get('profile_label') or LEGACY_LABEL
+
 rng=random.SystemRandom()
 LIMIT_LOCK=threading.Lock()
 FAILURES=defaultdict(deque)
@@ -31,7 +55,7 @@ def record_failure(client,now):
 
 def db(): return psycopg.connect(DB, connect_timeout=5, row_factory=dict_row)
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
-def ready(): return bool(DB and len(ADMIN)>=24 and len(KEY)==20)
+def ready(): return bool(DB and len(ADMIN)>=24 and len(KEY)==20 and not PACK_ERROR)
 def setup():
     with db() as c:
         c.execute("""CREATE TABLE IF NOT EXISTS orkeniet_demo_attempts(
@@ -42,6 +66,10 @@ def setup():
         c.execute('ALTER TABLE orkeniet_demo_attempts ADD COLUMN IF NOT EXISTS display_code text')
         c.execute('ALTER TABLE orkeniet_demo_attempts ADD COLUMN IF NOT EXISTS browser_hash text')
         c.execute('CREATE UNIQUE INDEX IF NOT EXISTS orkeniet_demo_code_idx ON orkeniet_demo_attempts(display_code)')
+        c.execute("ALTER TABLE orkeniet_demo_attempts ADD COLUMN IF NOT EXISTS profile text NOT NULL DEFAULT 'legacy'")
+        c.execute('ALTER TABLE orkeniet_demo_attempts ADD COLUMN IF NOT EXISTS profile_label jsonb')
+        c.execute('ALTER TABLE orkeniet_demo_attempts ADD COLUMN IF NOT EXISTS bank_snapshot jsonb')
+        c.execute('ALTER TABLE orkeniet_demo_attempts ADD COLUMN IF NOT EXISTS bank_version text')
 def fail(msg,status=400): return jsonify(error=msg),status
 @app.after_request
 def secure(r):
@@ -52,29 +80,37 @@ def secure(r):
     return r
 @app.get('/')
 def home(): return send_from_directory(ROOT,'cabinet.html')
+@app.get('/api/profiles')
+def list_profiles():
+    if not ready(): return fail('Configuration pending',503)
+    return jsonify(profiles=profiles(),version=PACK['version'] if PACK else 'legacy',pilot=True)
 @app.get('/health')
 def health():
     if not ready(): return fail('Configuration pending',503)
     try:
         with db() as c: c.execute('SELECT 1')
-        return jsonify(ok=True,pilot=True)
+        return jsonify(ok=True,pilot=True,profiles=len(profiles()),version=PACK['version'] if PACK else 'legacy')
     except Exception: return fail('Database unavailable',503)
 def get_attempt(c,code):
     if not isinstance(code,str) or not re.fullmatch(r'[0-9]{4}',code.strip()): return None
     return c.execute('SELECT * FROM orkeniet_demo_attempts WHERE code_hash=%s FOR UPDATE',(digest(code.strip().upper()),)).fetchone()
 def finalize(c,a,now):
     if a['finished'] is not None: return a
-    score=sum(5 for q in a['layout'] if str(q['id']) in a['answers'] and q['order'][a['answers'][str(q['id'])]]==KEY[q['id']])
+    bank=bank_for(a)
+    score=sum(5 for q in a['layout'] if str(q['id']) in a['answers'] and q['order'][a['answers'][str(q['id'])]]==bank[q['id']]['key'])
     a['score']=score; a['finished']=now
     c.execute('UPDATE orkeniet_demo_attempts SET score=%s,finished=%s WHERE id=%s',(score,now,a['id']))
     return a
 def state(a,now):
     res={k:a[k] for k in ['id','lang','format','started','deadline','score','finished','answers']}
+    res['profile_label']=label_for(a)
+    res['profile']=a.get('profile','legacy')
     res['remaining']=max(0,(a['deadline'] or now)-now) if a['started'] else 2400
     if a['finished'] is not None:
         n=a['score'];res['award']='certificate' if a['format']=='certificate' or n<70 else 'I' if n>=90 else 'II' if n>=80 else 'III'
     if a['started'] and not a['finished']:
-        res['questions']=[{'id':x['id'],'block':BANK[x['id']]['block'],'text':BANK[x['id']][a['lang']],'options':[BANK[x['id']][a['lang']+'Options'][j] for j in x['order']]} for x in a['layout']]
+        bank=bank_for(a)
+        res['questions']=[{'id':x['id'],'block':bank[x['id']]['block'],'text':bank[x['id']][a['lang']],'options':[bank[x['id']][a['lang']+'Options'][j] for j in x['order']]} for x in a['layout']]
     return res
 @app.post('/api/participant')
 def participant():
@@ -129,12 +165,18 @@ def admin():
     try:
         with db() as c:
             if action=='create':
-                lang=d.get('lang');fmt=d.get('format')
+                lang=d.get('lang');fmt=d.get('format');pid=d.get('profile','legacy')
+                if PACK:
+                    if not isinstance(pid,str) or pid not in PACK['profiles']: return fail('Бейінді таңдаңыз / Выберите профиль')
+                    p=PACK['profiles'][pid]; label={'kk':p['kk'],'ru':p['ru']}; snapshot=PACK['general']+p['questions']; version=PACK['version']
+                else:
+                    if pid!='legacy': return fail('Профиль недоступен')
+                    label=LEGACY_LABEL;snapshot=bank_for({});version='legacy'
                 if lang not in ('kk','ru') or fmt not in ('contest','certificate'):return fail('Выберите язык и формат')
                 for _ in range(100):
                     code=str(1000+secrets.randbelow(9000)); ident='DEMO-'+secrets.token_hex(5).upper()
-                    row=c.execute('INSERT INTO orkeniet_demo_attempts(id,code_hash,created_at,lang,format,display_code) VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id',(ident,digest(code),now,lang,fmt,code)).fetchone()
-                    if row: return jsonify(id=ident,code=code)
+                    row=c.execute('INSERT INTO orkeniet_demo_attempts(id,code_hash,created_at,lang,format,display_code,profile,profile_label,bank_snapshot,bank_version) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id',(ident,digest(code),now,lang,fmt,code,pid,Jsonb(label),Jsonb(snapshot),version)).fetchone()
+                    if row: return jsonify(id=ident,code=code,profile_label=label)
                 return fail('Бос код жоқ / Нет свободного кода',409)
             if action=='rebind':
                 cid=d.get('id','')
@@ -144,7 +186,7 @@ def admin():
             rows=c.execute('SELECT * FROM orkeniet_demo_attempts ORDER BY created_at DESC LIMIT 500 FOR UPDATE').fetchall()
             for a in rows:
                 if a['started'] and a['finished'] is None and now>=a['deadline']:finalize(c,a,now)
-            result=[{**{k:a[k] for k in ['id','display_code','lang','format','created_at','started','deadline','score','finished']},'answered':len(a['answers'])} for a in rows]
+            result=[{**{k:a[k] for k in ['id','display_code','lang','format','created_at','started','deadline','score','finished','profile','bank_version']},'answered':len(a['answers']),'profile_label':label_for(a)} for a in rows]
             if action=='export':
                 for i,a in enumerate(rows):result[i]['answers']=a['answers'];result[i]['layout']=a['layout']
             return jsonify(rows=result)
