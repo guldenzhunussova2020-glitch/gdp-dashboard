@@ -27,7 +27,7 @@ try:
                 assert q['id']==i and q['key'] in range(4) and len(q['kkOptions'])==4 and len(q['ruOptions'])==4
 except Exception:
     PACK_ERROR=True; PACK=None
-LEGACY_LABEL={'kk':'Мектеп • Қазақстан тарихы (бастапқы демо)','ru':'Школа • История Казахстана (исходный демо)'}
+LEGACY_LABEL={'kk':'Мектеп • Қазақстан тарихы ','ru':'Школа • История Казахстана '}
 def profiles():
     if not PACK: return [{'id':'legacy',**LEGACY_LABEL}]
     return [{'id':pid,'kk':p['kk'],'ru':p['ru']} for pid,p in PACK['profiles'].items()]
@@ -55,7 +55,7 @@ def record_failure(client,now):
 
 def db(): return psycopg.connect(DB, connect_timeout=5, row_factory=dict_row)
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
-def ready(): return bool(DB and len(ADMIN)>=24 and len(KEY)==20 and not PACK_ERROR)
+def ready(): return bool(DB and len(ADMIN)>=24 and len(KEY)==20 and PACK and not PACK_ERROR)
 def setup():
     with db() as c:
         c.execute("""CREATE TABLE IF NOT EXISTS orkeniet_demo_attempts(
@@ -83,17 +83,17 @@ def home(): return send_from_directory(ROOT,'cabinet.html')
 @app.get('/api/profiles')
 def list_profiles():
     if not ready(): return fail('Configuration pending',503)
-    return jsonify(profiles=profiles(),version=PACK['version'] if PACK else 'legacy',pilot=True)
+    return jsonify(profiles=profiles(),version=PACK['version'] if PACK else 'legacy',pilot=False)
 @app.get('/health')
 def health():
     if not ready(): return fail('Configuration pending',503)
     try:
         with db() as c: c.execute('SELECT 1')
-        return jsonify(ok=True,pilot=True,profiles=len(profiles()),version=PACK['version'] if PACK else 'legacy')
+        return jsonify(ok=True,pilot=False,profiles=len(profiles()),version=PACK['version'] if PACK else 'legacy')
     except Exception: return fail('Database unavailable',503)
 def get_attempt(c,code):
     if not isinstance(code,str) or not re.fullmatch(r'[0-9]{4}',code.strip()): return None
-    return c.execute('SELECT * FROM orkeniet_demo_attempts WHERE code_hash=%s FOR UPDATE',(digest(code.strip().upper()),)).fetchone()
+    return c.execute("SELECT * FROM orkeniet_demo_attempts WHERE code_hash=%s AND id LIKE 'ORK-%%' FOR UPDATE",(digest(code.strip().upper()),)).fetchone()
 def finalize(c,a,now):
     if a['finished'] is not None: return a
     bank=bank_for(a)
@@ -136,7 +136,7 @@ def participant():
             if a['started'] and a['finished'] is None and now>=a['deadline']: a=finalize(c,a,now)
             if action=='start' and not a['started']:
                 if data.get('agree') is not True: return fail('Подтвердите правила')
-                # Only a demonstration; official contest activation is intentionally unavailable.
+                # Start the timed contest attempt.
                 ids=list(range(20));rng.shuffle(ids)
                 layout=[]
                 for i in ids:
@@ -174,16 +174,16 @@ def admin():
                     label=LEGACY_LABEL;snapshot=bank_for({});version='legacy'
                 if lang not in ('kk','ru') or fmt not in ('contest','certificate'):return fail('Выберите язык и формат')
                 for _ in range(100):
-                    code=str(1000+secrets.randbelow(9000)); ident='DEMO-'+secrets.token_hex(5).upper()
+                    code=str(1000+secrets.randbelow(9000)); ident='ORK-'+secrets.token_hex(5).upper()
                     row=c.execute('INSERT INTO orkeniet_demo_attempts(id,code_hash,created_at,lang,format,display_code,profile,profile_label,bank_snapshot,bank_version) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id',(ident,digest(code),now,lang,fmt,code,pid,Jsonb(label),Jsonb(snapshot),version)).fetchone()
                     if row: return jsonify(id=ident,code=code,profile_label=label)
                 return fail('Бос код жоқ / Нет свободного кода',409)
             if action=='rebind':
                 cid=d.get('id','')
-                row=c.execute('UPDATE orkeniet_demo_attempts SET browser_hash=NULL WHERE id=%s AND finished IS NULL RETURNING id',(cid,)).fetchone()
+                row=c.execute("UPDATE orkeniet_demo_attempts SET browser_hash=NULL WHERE id=%s AND id LIKE 'ORK-%%' AND finished IS NULL RETURNING id",(cid,)).fetchone()
                 return jsonify(ok=True) if row else fail('Қолжетімсіз / Недоступно',404)
             if action not in ('list','export'): return fail('Unknown operation')
-            rows=c.execute('SELECT * FROM orkeniet_demo_attempts ORDER BY created_at DESC LIMIT 500 FOR UPDATE').fetchall()
+            rows=c.execute("SELECT * FROM orkeniet_demo_attempts WHERE id LIKE 'ORK-%' ORDER BY created_at DESC FOR UPDATE").fetchall()
             for a in rows:
                 if a['started'] and a['finished'] is None and now>=a['deadline']:finalize(c,a,now)
             result=[{**{k:a[k] for k in ['id','display_code','lang','format','created_at','started','deadline','score','finished','profile','bank_version']},'answered':len(a['answers']),'profile_label':label_for(a)} for a in rows]
