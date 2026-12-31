@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: orkeniet-cabinet
+    runtime: python
+    plan: free
+    region: frankfurt
+    rootDir: orkeniet-cabinet
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /health
+    autoDeployTrigger: 'off'
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: orkeniet-konkurs-pilot-db
+          property: connectionString
+databases:
+  - name: orkeniet-konkurs-pilot-db
+    plan: free
+    region: frankfurt
+    postgresMajorVersion: "16"
+    databaseName: orkeniet_konkurs_pilot_db
+    user: orkeniet_konkurs_pilot_db_user
+    ipAllowList: []
